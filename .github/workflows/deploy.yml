@@ -1,0 +1,84 @@
+name: Test, build and deploy
+on:
+  push: { branches: [main] }
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  packages: write
+
+env:
+  APP_IMAGE: ghcr.io/${{ github.repository }}/app:${{ github.sha }}
+  MIGRATE_IMAGE: ghcr.io/${{ github.repository }}/migrate:${{ github.sha }}
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    services:
+      postgres:
+        image: pgvector/pgvector:pg16
+        env: { POSTGRES_PASSWORD: test, POSTGRES_DB: leadsaver_test }
+        ports: ["5432:5432"]
+        options: --health-cmd "pg_isready" --health-interval 5s --health-retries 10
+    env:
+      TEST_DATABASE_URL: postgres://postgres:test@localhost:5432/leadsaver_test
+    steps:
+      - uses: actions/checkout@v4
+      - uses: pnpm/action-setup@v4
+      - uses: actions/setup-node@v4
+        with: { node-version: 22, cache: pnpm }
+      - run: pnpm install --frozen-lockfile
+      - run: pnpm typecheck
+      - run: pnpm test
+
+  build:
+    needs: test
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: docker/login-action@v3
+        with: { registry: ghcr.io, username: "${{ github.actor }}", password: "${{ secrets.GITHUB_TOKEN }}" }
+      - uses: docker/setup-buildx-action@v3
+      - uses: docker/build-push-action@v6
+        with: { context: ., target: runner, push: true, tags: "${{ env.APP_IMAGE }}", cache-from: type=gha, cache-to: "type=gha,mode=max" }
+      - uses: docker/build-push-action@v6
+        with: { context: ., target: builder, push: true, tags: "${{ env.MIGRATE_IMAGE }}", cache-from: type=gha }
+
+  deploy:
+    needs: build
+    runs-on: ubuntu-latest
+    # Set the repository variable DEPLOY_ENABLED=true once the VPS is ready.
+    if: vars.DEPLOY_ENABLED == 'true'
+    steps:
+      - uses: actions/checkout@v4
+      - name: Prepare SSH
+        run: |
+          install -m 700 -d ~/.ssh
+          echo "${{ secrets.VPS_SSH_KEY }}" > ~/.ssh/id_ed25519 && chmod 600 ~/.ssh/id_ed25519
+          echo "${{ secrets.VPS_KNOWN_HOSTS }}" > ~/.ssh/known_hosts
+      - name: Copy compose files
+        run: scp docker-compose.yml Caddyfile "${{ secrets.VPS_USER }}@${{ secrets.VPS_HOST }}:/opt/leadsaver/" && scp -r deploy "${{ secrets.VPS_USER }}@${{ secrets.VPS_HOST }}:/opt/leadsaver/"
+      - name: Roll out
+        run: |
+          ssh "${{ secrets.VPS_USER }}@${{ secrets.VPS_HOST }}" bash -se <<SCRIPT
+          set -euo pipefail
+          cd /opt/leadsaver
+          export APP_IMAGE="${APP_IMAGE}" MIGRATE_IMAGE="${MIGRATE_IMAGE}"
+          # Record the deployed images in .env so a manual `docker compose up -d` uses them instead of trying to build.
+          sed -i '/^APP_IMAGE=/d;/^MIGRATE_IMAGE=/d' .env
+          [ -z "\$(tail -c1 .env)" ] || echo >> .env
+          printf 'APP_IMAGE=%s\nMIGRATE_IMAGE=%s\n' "${APP_IMAGE}" "${MIGRATE_IMAGE}" >> .env
+          echo "${{ secrets.GITHUB_TOKEN }}" | docker login ghcr.io -u "${{ github.actor }}" --password-stdin
+          # No --ignore-buildable: both services have a build section, so it skipped the pull entirely.
+          docker compose pull app migrate
+          # The job's token expires when the job ends; a stale login makes later manual pulls fail with "denied".
+          docker logout ghcr.io
+          # -T and </dev/null: without them this reads the rest of this script from stdin and the job "succeeds" early.
+          docker compose run --rm -T migrate </dev/null
+          docker compose up -d --no-build --remove-orphans
+          for i in \$(seq 1 30); do
+            docker compose exec -T app node -e "fetch('http://127.0.0.1:3000/api/health').then(r=>process.exit(r.ok?0:1)).catch(()=>process.exit(1))" && { echo healthy; exit 0; }
+            sleep 5
+          done
+          echo "app did not become healthy" >&2; exit 1
+          SCRIPT

@@ -1,0 +1,29 @@
+name: Uptime check
+on:
+  schedule: [{ cron: "*/15 * * * *" }]
+  workflow_dispatch:
+
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    # Set the repository variables DOMAIN (e.g. leads.example.com) and UPTIME_ENABLED=true after the first deploy.
+    if: vars.UPTIME_ENABLED == 'true'
+    steps:
+      - name: Health endpoint
+        run: curl -fsS --max-time 20 --retry 2 --retry-delay 10 https://${{ vars.DOMAIN }}/api/health
+      - name: Messenger webhook answers (403 without the verify token is healthy)
+        if: vars.CHANNEL == 'messenger'
+        run: |
+          code=$(curl -s -o /dev/null -w '%{http_code}' --max-time 20 "https://${{ vars.DOMAIN }}/api/messenger/webhook?hub.mode=subscribe&hub.verify_token=uptime-check")
+          test "$code" = "403" || { echo "webhook returned $code"; exit 1; }
+      - name: Privacy policy is up (Meta checks it)
+        run: curl -fsS --max-time 20 -o /dev/null https://${{ vars.DOMAIN }}/privacy
+      - name: WhatsApp session connected (OpenWA only)
+        if: vars.CHANNEL == 'openwa'
+        run: curl -fsS --max-time 20 https://${{ vars.DOMAIN }}/api/health | grep -q '"whatsapp":"ready"'
+      # Only once on the Cloud API: set the repository variable CHANNEL=whatsapp.
+      - name: Webhook route answers (403 without a valid token is healthy)
+        if: vars.CHANNEL == 'whatsapp'
+        run: |
+          code=$(curl -s -o /dev/null -w '%{http_code}' --max-time 20 --retry 2 "https://${{ vars.DOMAIN }}/api/whatsapp/webhook?hub.mode=subscribe&hub.verify_token=uptime-check")
+          test "$code" = "403" || { echo "webhook returned $code"; exit 1; }

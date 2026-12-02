@@ -1,0 +1,131 @@
+# Memory limits total 5.9 GB, leaving headroom on the 8 GB VPS.
+x-app-env: &app-env
+  DATABASE_URL: postgres://leadsaver:${POSTGRES_PASSWORD}@postgres:5432/leadsaver
+  CHANNEL: ${CHANNEL:-messenger}
+  LLM_PROVIDER: ${LLM_PROVIDER:-deepseek}
+  TRANSCRIBER: ${TRANSCRIBER:-groq}
+  EMBEDDER: e5
+  STORAGE: ${STORAGE:-r2}
+  INNGEST_BASE_URL: http://inngest:8288
+  INNGEST_EVENT_KEY: ${INNGEST_EVENT_KEY}
+  INNGEST_SIGNING_KEY: ${INNGEST_SIGNING_KEY}
+  AUTH_SECRET: ${AUTH_SECRET}
+  AUTH_TRUST_HOST: "true"
+  AUTH_URL: https://${DOMAIN:-leads.example.com}/api/auth
+  DEEPSEEK_API_KEY: ${DEEPSEEK_API_KEY:-}
+  GROQ_API_KEY: ${GROQ_API_KEY:-}
+  DOC_READER: ${DOC_READER:-vision}
+  VISION_API_KEY: ${VISION_API_KEY:-}
+  VISION_BASE_URL: ${VISION_BASE_URL:-https://api.groq.com/openai/v1}
+  VISION_MODEL: ${VISION_MODEL:-meta-llama/llama-4-scout-17b-16e-instruct}
+  MESSENGER_PAGE_ID: ${MESSENGER_PAGE_ID:-}
+  MESSENGER_PAGE_ACCESS_TOKEN: ${MESSENGER_PAGE_ACCESS_TOKEN:-}
+  MESSENGER_APP_ID: ${MESSENGER_APP_ID:-}
+  MESSENGER_APP_SECRET: ${MESSENGER_APP_SECRET:-}
+  MESSENGER_VERIFY_TOKEN: ${MESSENGER_VERIFY_TOKEN:-}
+  MESSENGER_GRAPH_VERSION: ${MESSENGER_GRAPH_VERSION:-v27.0}
+  PUBLIC_URL: https://${DOMAIN:-leads.example.com}
+  WHATSAPP_ACCESS_TOKEN: ${WHATSAPP_ACCESS_TOKEN:-}
+  WHATSAPP_PHONE_NUMBER_ID: ${WHATSAPP_PHONE_NUMBER_ID:-}
+  WHATSAPP_APP_SECRET: ${WHATSAPP_APP_SECRET:-}
+  WHATSAPP_VERIFY_TOKEN: ${WHATSAPP_VERIFY_TOKEN:-}
+  R2_ACCOUNT_ID: ${R2_ACCOUNT_ID:-}
+  R2_ACCESS_KEY_ID: ${R2_ACCESS_KEY_ID:-}
+  R2_SECRET_ACCESS_KEY: ${R2_SECRET_ACCESS_KEY:-}
+  R2_BUCKET: ${R2_BUCKET:-}
+  SENTRY_DSN: ${SENTRY_DSN:-}
+  SIMULATOR_TOKEN: ${SIMULATOR_TOKEN:-}
+
+services:
+  app:
+    image: ${APP_IMAGE:-leadsaver-app}
+    build: { context: ., target: runner }
+    restart: unless-stopped
+    environment: *app-env
+    depends_on:
+      postgres: { condition: service_healthy }
+    volumes: [media:/app/.data]
+    mem_limit: 2g
+    networks: [internal]
+
+  # One-shot: `docker compose run --rm migrate`
+  migrate:
+    image: ${MIGRATE_IMAGE:-leadsaver-migrate}
+    build: { context: ., target: builder }
+    profiles: [tools]
+    command: sh -c "pnpm db:migrate && pnpm db:seed"
+    environment:
+      <<: *app-env
+      ADMIN_EMAIL: ${ADMIN_EMAIL:-}
+      ADMIN_PASSWORD: ${ADMIN_PASSWORD:-}
+    depends_on:
+      postgres: { condition: service_healthy }
+    networks: [internal]
+
+  postgres:
+    image: pgvector/pgvector:pg16
+    restart: unless-stopped
+    environment:
+      POSTGRES_USER: leadsaver
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?set POSTGRES_PASSWORD}
+      POSTGRES_DB: leadsaver
+    command: >
+      postgres -c shared_buffers=512MB -c effective_cache_size=1500MB -c work_mem=16MB -c max_connections=100
+    volumes:
+      - pgdata:/var/lib/postgresql/data
+      - ./deploy/init-db.sql:/docker-entrypoint-initdb.d/10-inngest.sql:ro
+    healthcheck:
+      test: [CMD-SHELL, pg_isready -U leadsaver -d leadsaver]
+      interval: 10s
+      timeout: 5s
+      retries: 10
+    mem_limit: 2g
+    networks: [internal]
+
+  redis:
+    image: redis:7-alpine
+    restart: unless-stopped
+    command: redis-server --appendonly yes --maxmemory 400mb --maxmemory-policy noeviction
+    volumes: [redisdata:/data]
+    healthcheck:
+      test: [CMD, redis-cli, ping]
+      interval: 10s
+      timeout: 3s
+      retries: 10
+    mem_limit: 512m
+    networks: [internal]
+
+  inngest:
+    image: inngest/inngest:v1.51.0
+    restart: unless-stopped
+    command: >
+      inngest start
+      --sdk-url http://app:3000/api/inngest
+      --port 8288
+      --postgres-uri postgres://leadsaver:${POSTGRES_PASSWORD}@postgres:5432/inngest
+      --redis-uri redis://redis:6379
+    environment:
+      INNGEST_EVENT_KEY: ${INNGEST_EVENT_KEY:?set INNGEST_EVENT_KEY}
+      INNGEST_SIGNING_KEY: ${INNGEST_SIGNING_KEY:?set INNGEST_SIGNING_KEY}
+    depends_on:
+      postgres: { condition: service_healthy }
+      redis: { condition: service_healthy }
+    mem_limit: 1g
+    networks: [internal]
+
+  caddy:
+    image: caddy:2-alpine
+    restart: unless-stopped
+    environment:
+      DOMAIN: ${DOMAIN:-leads.example.com}
+    ports: ["80:80", "443:443", "443:443/udp"]
+    volumes:
+      - ./Caddyfile:/etc/caddy/Caddyfile:ro
+      - caddydata:/data
+      - caddyconfig:/config
+    depends_on: [app]
+    mem_limit: 256m
+    networks: [internal]
+
+volumes: { pgdata: {}, redisdata: {}, media: {}, caddydata: {}, caddyconfig: {} }
+networks: { internal: {} }
